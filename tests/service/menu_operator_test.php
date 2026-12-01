@@ -405,6 +405,100 @@ class menu_operator_test extends \PHPUnit\Framework\TestCase
 		$this->assertEquals('Translated GLOBAL_MODERATORS', $groups[1]['group_name']);
 		$this->assertFalse($groups[1]['selected']);
 	}
+
+	public function test_save_item_truncates_many_emojis_within_column_limit()
+	{
+		$this->db->expects($this->once())
+			->method('sql_build_array')
+			->with('UPDATE', $this->callback(function($sql_ary) {
+				// 40 emojis encoded as &#127881; (9 chars each = 360) must be trimmed to <= 255 without broken entities
+				return utf8_strlen($sql_ary['item_name']) <= 255
+					&& preg_match('/^(?:&#\d+;)+$/', $sql_ary['item_name']) === 1;
+			}))
+			->willReturn("item_name = 'test'");
+
+		$this->db->expects($this->once())
+			->method('sql_query');
+
+		$data = [
+			'parent_id'    => 0,
+			'item_name'    => str_repeat('🎉', 40),
+			'item_url'     => 'index.php',
+			'item_icon'    => '',
+			'item_target'  => '_self',
+			'item_enabled' => 1,
+			'item_desc'    => '',
+		];
+
+		$result = $this->operator->save_item($data, 1);
+		$this->assertEquals(1, $result);
+	}
+
+	public function test_update_hierarchy_rejects_self_parenting_and_cycles()
+	{
+		$existing = [
+			['item_id' => 1, 'parent_id' => 0, 'item_order' => 1],
+			['item_id' => 2, 'parent_id' => 0, 'item_order' => 2],
+		];
+
+		// Only the initial SELECT in get_items_by_id_map() should run; no UPDATE should be executed
+		$this->db->expects($this->exactly(2))
+			->method('sql_query')
+			->with($this->stringContains('SELECT * FROM'))
+			->willReturn('result_handle');
+
+		$this->db->expects($this->any())
+			->method('sql_fetchrow')
+			->willReturnOnConsecutiveCalls(
+				$existing[0], $existing[1], false,
+				$existing[0], $existing[1], false
+			);
+
+		// Self-parenting: item 1 has parent_id = 1
+		$this->assertFalse($this->operator->update_hierarchy([
+			['id' => 1, 'parent_id' => 1, 'order' => 1],
+		]));
+
+		// Cycle: 1 -> 2 and 2 -> 1
+		$this->assertFalse($this->operator->update_hierarchy([
+			['id' => 1, 'parent_id' => 2, 'order' => 1],
+			['id' => 2, 'parent_id' => 1, 'order' => 1],
+		]));
+	}
+
+	public function test_update_hierarchy_batches_updates_in_single_query()
+	{
+		$existing = [
+			['item_id' => 1, 'parent_id' => 0, 'item_order' => 1],
+			['item_id' => 2, 'parent_id' => 0, 'item_order' => 2],
+		];
+
+		$queries = [];
+		$this->db->expects($this->exactly(2))
+			->method('sql_query')
+			->willReturnCallback(function($sql) use (&$queries) {
+				$queries[] = $sql;
+				return 'result_handle';
+			});
+
+		$this->db->expects($this->any())
+			->method('sql_fetchrow')
+			->willReturnOnConsecutiveCalls($existing[0], $existing[1], false);
+
+		$this->db->expects($this->once())
+			->method('sql_in_set')
+			->with('item_id', [1, 2])
+			->willReturn('item_id IN (1, 2)');
+
+		$result = $this->operator->update_hierarchy([
+			['id' => 1, 'parent_id' => 0, 'order' => 2],
+			['id' => 2, 'parent_id' => 1, 'order' => 1],
+		]);
+
+		$this->assertTrue($result);
+		$this->assertCount(2, $queries);
+		$this->assertStringContainsString('CASE item_id', $queries[1]);
+	}
 }
 
 

@@ -355,25 +355,23 @@ class menu_operator
 		}
 
 		// Only Level 2 and Level 3 items (children of Level 1 or Level 2 parent) can have item_desc (max 60 chars)
-		$item_desc = ($parent_level === 1 || $parent_level === 2) ? (string) ($data['item_desc'] ?? '') : '';
-		if (utf8_strlen($item_desc) > 60)
-		{
-			$item_desc = utf8_substr($item_desc, 0, 60);
-		}
+		$item_desc = ($parent_level === 1 || $parent_level === 2) ? $this->prepare_text_field($data['item_desc'] ?? '', 60, 255) : '';
+		$item_name = $this->prepare_text_field($data['item_name'] ?? '', 255, 255);
 
-		$item_name = (string) ($data['item_name'] ?? '');
-		if (function_exists('utf8_encode_ucr'))
+		$item_url = truncate_string((string) ($data['item_url'] ?? ''), 255, 255);
+		$item_icon = truncate_string((string) ($data['item_icon'] ?? ''), 100, 100);
+		$item_target = (string) ($data['item_target'] ?? '_self');
+		if (!in_array($item_target, ['_self', '_blank'], true))
 		{
-			$item_name = utf8_encode_ucr($item_name);
-			$item_desc = utf8_encode_ucr($item_desc);
+			$item_target = '_self';
 		}
 
 		$sql_ary = [
 			'parent_id'			=> $parent_id,
 			'item_name'			=> $item_name,
-			'item_url'			=> (string) ($data['item_url'] ?? ''),
-			'item_icon'			=> (string) ($data['item_icon'] ?? ''),
-			'item_target'		=> (string) ($data['item_target'] ?? '_self'),
+			'item_url'			=> $item_url,
+			'item_icon'			=> $item_icon,
+			'item_target'		=> $item_target,
 			'item_enabled'		=> (int) ($data['item_enabled'] ?? 1),
 			'item_hide_groups'	=> $hide_groups,
 			'item_desc'			=> $item_desc,
@@ -412,49 +410,151 @@ class menu_operator
 	}
 
 	/**
+	 * Truncate a text field without splitting HTML entities and encode 4-byte UTF-8 characters
+	 * while ensuring the encoded result fits within the database column limit.
+	 *
+	 * @param string $text
+	 * @param int    $max_chars        Maximum visual characters
+	 * @param int    $max_store_length Maximum storage length in the database column
+	 * @return string
+	 */
+	protected function prepare_text_field($text, $max_chars, $max_store_length = 255)
+	{
+		$text = (string) $text;
+		if ($text === '')
+		{
+			return '';
+		}
+
+		$text = truncate_string($text, $max_chars, $max_store_length);
+		$encoded = utf8_encode_ucr($text);
+
+		if (utf8_strlen($encoded) > $max_store_length)
+		{
+			$chars = utf8_str_split(html_entity_decode($text, ENT_COMPAT, 'UTF-8'));
+			$chars = array_map(function($char) {
+				return utf8_encode_ucr(utf8_htmlspecialchars($char));
+			}, $chars);
+
+			while (!empty($chars) && utf8_strlen(implode('', $chars)) > $max_store_length)
+			{
+				array_pop($chars);
+			}
+			$encoded = implode('', $chars);
+		}
+
+		return $encoded;
+	}
+
+	/**
 	 * Bulk update item hierarchy (parent_id and item_order) from nested SortableJS output.
+	 * Validates the complete proposed hierarchy before writing (existing IDs, no self-parenting,
+	 * no cycles, max depth 3) and applies changed rows in a single batched UPDATE query.
 	 *
 	 * @param array $items List of array('id' => int, 'parent_id' => int, 'order' => int)
+	 * @return bool True if the hierarchy is valid (and updated if changed), false if rejected
 	 */
 	public function update_hierarchy(array $items)
 	{
 		if (empty($items))
 		{
-			return;
+			return false;
 		}
 
 		$all_map = $this->get_items_by_id_map();
+		if (empty($all_map))
+		{
+			return false;
+		}
 
-		$this->db->sql_transaction('begin');
+		// Build complete proposed parent map starting from current DB state
+		$proposed_parents = [];
+		foreach ($all_map as $existing_id => $row)
+		{
+			$proposed_parents[(int) $existing_id] = (int) $row['parent_id'];
+		}
 
+		$proposed_orders = [];
 		foreach ($items as $item)
 		{
 			$id = (int) ($item['id'] ?? 0);
 			$parent_id = (int) ($item['parent_id'] ?? 0);
 			$order = (int) ($item['order'] ?? 0);
 
-			if ($id > 0)
+			// Require existing item ID
+			if ($id <= 0 || !isset($all_map[$id]))
 			{
-				if ($parent_id > 0)
+				return false;
+			}
+
+			// Reject self-parenting or non-existent parent ID
+			if ($parent_id < 0 || $parent_id === $id || ($parent_id > 0 && !isset($all_map[$parent_id])))
+			{
+				return false;
+			}
+
+			$proposed_parents[$id] = $parent_id;
+			$proposed_orders[$id] = $order;
+		}
+
+		if (empty($proposed_orders))
+		{
+			return false;
+		}
+
+		// Validate the complete proposed tree for cycles and max depth (3 levels)
+		foreach ($proposed_parents as $id => $parent_id)
+		{
+			$visited = [$id => true];
+			$depth = 1;
+			$curr_parent = $parent_id;
+
+			while ($curr_parent > 0)
+			{
+				if (!isset($proposed_parents[$curr_parent]) || isset($visited[$curr_parent]))
 				{
-					$parent_level = $this->get_item_level($parent_id, $all_map);
-					$subtree_height = $this->get_subtree_height($id, $all_map);
-					if (($parent_level + 1 + $subtree_height) > 3)
-					{
-						$parent_id = (int) ($all_map[$id]['parent_id'] ?? 0);
-					}
+					return false;
 				}
 
-				$sql = 'UPDATE ' . $this->table_name . '
-					SET parent_id = ' . (int) $parent_id . ',
-						item_order = ' . (int) $order . '
-					WHERE item_id = ' . (int) $id;
-				$this->db->sql_query($sql);
+				$visited[$curr_parent] = true;
+				$depth++;
+
+				if ($depth > 3)
+				{
+					return false;
+				}
+
+				$curr_parent = $proposed_parents[$curr_parent];
 			}
 		}
 
-		$this->db->sql_transaction('commit');
-		$this->purge_cache();
+		// Collect only items that actually changed
+		$changed_ids = [];
+		$parent_cases = [];
+		$order_cases = [];
+
+		foreach ($proposed_orders as $id => $order)
+		{
+			$new_parent = $proposed_parents[$id];
+			if ($new_parent !== (int) $all_map[$id]['parent_id'] || $order !== (int) $all_map[$id]['item_order'])
+			{
+				$changed_ids[] = $id;
+				$parent_cases[] = 'WHEN ' . $id . ' THEN ' . $new_parent;
+				$order_cases[] = 'WHEN ' . $id . ' THEN ' . $order;
+			}
+		}
+
+		if (!empty($changed_ids))
+		{
+			$sql = 'UPDATE ' . $this->table_name . '
+				SET parent_id = CASE item_id ' . implode(' ', $parent_cases) . ' ELSE parent_id END,
+					item_order = CASE item_id ' . implode(' ', $order_cases) . ' ELSE item_order END
+				WHERE ' . $this->db->sql_in_set('item_id', $changed_ids);
+			$this->db->sql_query($sql);
+			$this->purge_cache();
+		}
+
+		return true;
 	}
 
 	/**

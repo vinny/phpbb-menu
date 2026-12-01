@@ -229,7 +229,7 @@
 				.attr('data-original-title', res.title);
 		});
 
-		phpbb.addAjaxCallback('row_delete', function(_res) {
+		phpbb.addAjaxCallback('vinny_menu_row_delete', function(_res) {
 			var $li = $(this).closest('li');
 			$li.fadeOut(300, function() {
 				$li.remove();

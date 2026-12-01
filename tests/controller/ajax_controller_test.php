@@ -140,7 +140,8 @@ class ajax_controller_test extends \PHPUnit\Framework\TestCase
 
 		$this->operator->expects($this->once())
 			->method('update_hierarchy')
-			->with($items);
+			->with($items)
+			->willReturn(true);
 
 		$response = $this->controller->reorder();
 		$this->assertInstanceOf(\Symfony\Component\HttpFoundation\JsonResponse::class, $response);

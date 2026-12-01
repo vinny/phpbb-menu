@@ -45,7 +45,7 @@
 				<dd>
 					<input type="text" id="item_icon" name="item_icon" value="{{ ITEM_ICON }}" maxlength="100" placeholder="{{ lang('MENU_ITEM_ICON_PLACEHOLDER')|e('html_attr') }}" />
 					<span class="menu-icon-preview">
-						<i class="icon fa {% if ITEM_ICON %}{{ ITEM_ICON }}{% endif %} fa-fw"{% if not ITEM_ICON %} style="display: none;"{% endif %}></i>
+						<i class="icon fa {% if ITEM_ICON %}{{ ITEM_ICON }}{% endif %} fa-fw" aria-hidden="true"{% if not ITEM_ICON %} style="display: none;"{% endif %}></i>
 					</span>
 				</dd>
 			</dl>
@@ -185,7 +185,7 @@
 				<dd>
 					<input type="text" id="item_icon" name="item_icon" value="" maxlength="100" placeholder="{{ lang('MENU_ITEM_ICON_PLACEHOLDER')|e('html_attr') }}" />
 					<span class="menu-icon-preview">
-						<i class="icon fa fa-fw" style="display: none;"></i>
+						<i class="icon fa fa-fw" aria-hidden="true" style="display: none;"></i>
 					</span>
 				</dd>
 			</dl>
@@ -248,7 +248,7 @@
 								{% endif %}
 							</a>
 							<a href="{{ item.U_EDIT }}"><i class="icon acp-icon fa-pencil fa-fw" aria-hidden="true" title="{{ lang('EDIT')|e('html_attr') }}"></i></a>
-							<a href="{{ item.U_DELETE }}" data-ajax="row_delete"><i class="icon acp-icon fa-trash fa-fw" aria-hidden="true" title="{{ lang('DELETE')|e('html_attr') }}"></i></a>
+							<a href="{{ item.U_DELETE }}" data-ajax="vinny_menu_row_delete"><i class="icon acp-icon fa-trash fa-fw" aria-hidden="true" title="{{ lang('DELETE')|e('html_attr') }}"></i></a>
 						</div>
 					</div>
 					<ol class="nested-sortable">
@@ -270,7 +270,7 @@
 											{% endif %}
 										</a>
 										<a href="{{ child.U_EDIT }}"><i class="icon acp-icon fa-pencil fa-fw" aria-hidden="true" title="{{ lang('EDIT')|e('html_attr') }}"></i></a>
-										<a href="{{ child.U_DELETE }}" data-ajax="row_delete"><i class="icon acp-icon fa-trash fa-fw" aria-hidden="true" title="{{ lang('DELETE')|e('html_attr') }}"></i></a>
+										<a href="{{ child.U_DELETE }}" data-ajax="vinny_menu_row_delete"><i class="icon acp-icon fa-trash fa-fw" aria-hidden="true" title="{{ lang('DELETE')|e('html_attr') }}"></i></a>
 									</div>
 								</div>
 								<ol class="nested-sortable">
@@ -292,7 +292,7 @@
 														{% endif %}
 													</a>
 													<a href="{{ subchild.U_EDIT }}"><i class="icon acp-icon fa-pencil fa-fw" aria-hidden="true" title="{{ lang('EDIT')|e('html_attr') }}"></i></a>
-													<a href="{{ subchild.U_DELETE }}" data-ajax="row_delete"><i class="icon acp-icon fa-trash fa-fw" aria-hidden="true" title="{{ lang('DELETE')|e('html_attr') }}"></i></a>
+													<a href="{{ subchild.U_DELETE }}" data-ajax="vinny_menu_row_delete"><i class="icon acp-icon fa-trash fa-fw" aria-hidden="true" title="{{ lang('DELETE')|e('html_attr') }}"></i></a>
 												</div>
 											</div>
 										</li>

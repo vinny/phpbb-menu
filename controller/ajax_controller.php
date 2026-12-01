@@ -71,9 +71,8 @@ class ajax_controller
 		if (!empty($items_str))
 		{
 			$items_data = json_decode(htmlspecialchars_decode($items_str, ENT_COMPAT), true);
-			if (is_array($items_data))
+			if (is_array($items_data) && $this->menu_operator->update_hierarchy($items_data))
 			{
-				$this->menu_operator->update_hierarchy($items_data);
 				return new JsonResponse(['success' => true]);
 			}
 		}
