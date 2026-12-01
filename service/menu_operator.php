@@ -24,33 +24,40 @@ class menu_operator
 	/** @var \phpbb\user */
 	protected $user;
 
-	/** @var \phpbb\auth\auth */
-	protected $auth;
-
 	/** @var string */
 	protected $phpbb_root_path;
 
-	/** @var string */
-	protected $php_ext;
+	/** @var \phpbb\cache\driver\driver_interface|null */
+	protected $cache;
+
+	/** @var \phpbb\group\helper|null */
+	protected $group_helper;
 
 	/**
 	 * Constructor
 	 *
-	 * @param \phpbb\db\driver\driver_interface $db
-	 * @param string                            $table_name
-	 * @param \phpbb\user                       $user
-	 * @param \phpbb\auth\auth                  $auth
-	 * @param string                            $phpbb_root_path
-	 * @param string                            $php_ext
+	 * @param \phpbb\db\driver\driver_interface         $db
+	 * @param string                                    $table_name
+	 * @param \phpbb\user                               $user
+	 * @param string                                    $phpbb_root_path
+	 * @param \phpbb\cache\driver\driver_interface|null $cache
+	 * @param \phpbb\group\helper|null                  $group_helper
 	 */
-	public function __construct(\phpbb\db\driver\driver_interface $db, $table_name, \phpbb\user $user, \phpbb\auth\auth $auth, $phpbb_root_path, $php_ext)
+	public function __construct(
+		\phpbb\db\driver\driver_interface $db,
+		$table_name,
+		\phpbb\user $user,
+		$phpbb_root_path,
+		\phpbb\cache\driver\driver_interface $cache = null,
+		\phpbb\group\helper $group_helper = null
+	)
 	{
 		$this->db = $db;
 		$this->table_name = $table_name;
 		$this->user = $user;
-		$this->auth = $auth;
 		$this->phpbb_root_path = $phpbb_root_path;
-		$this->php_ext = $php_ext;
+		$this->cache = $cache;
+		$this->group_helper = $group_helper;
 	}
 
 	/**
@@ -88,40 +95,6 @@ class menu_operator
 		$this->db->sql_freeresult($result);
 
 		return $items;
-	}
-
-	/**
-	 * Fetch all items flattened in hierarchical sequence with depth metadata.
-	 *
-	 * @return array List of items with 'depth' key
-	 */
-	public function get_hierarchical_items()
-	{
-		$all_items = $this->get_all_items();
-		$tree = [];
-		$this->flatten_hierarchical_items($all_items, 0, 0, $tree);
-		return $tree;
-	}
-
-	/**
-	 * Recursive helper to flatten menu tree.
-	 *
-	 * @param array $items
-	 * @param int   $parent_id
-	 * @param int   $depth
-	 * @param array &$result
-	 */
-	protected function flatten_hierarchical_items($items, $parent_id, $depth, &$result)
-	{
-		foreach ($items as $item)
-		{
-			if ((int) $item['parent_id'] === (int) $parent_id)
-			{
-				$item['depth'] = $depth;
-				$result[] = $item;
-				$this->flatten_hierarchical_items($items, $item['item_id'], $depth + 1, $result);
-			}
-		}
 	}
 
 	/**
@@ -382,25 +355,23 @@ class menu_operator
 		}
 
 		// Only Level 2 and Level 3 items (children of Level 1 or Level 2 parent) can have item_desc (max 60 chars)
-		$item_desc = ($parent_level === 1 || $parent_level === 2) ? (string) ($data['item_desc'] ?? '') : '';
-		if (utf8_strlen($item_desc) > 60)
-		{
-			$item_desc = utf8_substr($item_desc, 0, 60);
-		}
+		$item_desc = ($parent_level === 1 || $parent_level === 2) ? $this->prepare_text_field($data['item_desc'] ?? '', 60, 255) : '';
+		$item_name = $this->prepare_text_field($data['item_name'] ?? '', 255, 255);
 
-		$item_name = (string) ($data['item_name'] ?? '');
-		if (function_exists('utf8_encode_ucr'))
+		$item_url = truncate_string((string) ($data['item_url'] ?? ''), 255, 255);
+		$item_icon = truncate_string((string) ($data['item_icon'] ?? ''), 100, 100);
+		$item_target = (string) ($data['item_target'] ?? '_self');
+		if (!in_array($item_target, ['_self', '_blank'], true))
 		{
-			$item_name = utf8_encode_ucr($item_name);
-			$item_desc = utf8_encode_ucr($item_desc);
+			$item_target = '_self';
 		}
 
 		$sql_ary = [
 			'parent_id'			=> $parent_id,
 			'item_name'			=> $item_name,
-			'item_url'			=> (string) ($data['item_url'] ?? ''),
-			'item_icon'			=> (string) ($data['item_icon'] ?? ''),
-			'item_target'		=> (string) ($data['item_target'] ?? '_self'),
+			'item_url'			=> $item_url,
+			'item_icon'			=> $item_icon,
+			'item_target'		=> $item_target,
 			'item_enabled'		=> (int) ($data['item_enabled'] ?? 1),
 			'item_hide_groups'	=> $hide_groups,
 			'item_desc'			=> $item_desc,
@@ -412,6 +383,9 @@ class menu_operator
 				SET ' . $this->db->sql_build_array('UPDATE', $sql_ary) . '
 				WHERE item_id = ' . (int) $item_id;
 			$this->db->sql_query($sql);
+
+			$this->purge_cache();
+
 			return $item_id;
 		}
 		else
@@ -427,84 +401,160 @@ class menu_operator
 			$sql = 'INSERT INTO ' . $this->table_name . ' ' . $this->db->sql_build_array('INSERT', $sql_ary);
 			$this->db->sql_query($sql);
 
-			return (int) $this->db->sql_nextid();
+			$new_id = (int) $this->db->sql_nextid();
+
+			$this->purge_cache();
+
+			return $new_id;
 		}
 	}
 
 	/**
+	 * Truncate a text field without splitting HTML entities and encode 4-byte UTF-8 characters
+	 * while ensuring the encoded result fits within the database column limit.
+	 *
+	 * @param string $text
+	 * @param int    $max_chars        Maximum visual characters
+	 * @param int    $max_store_length Maximum storage length in the database column
+	 * @return string
+	 */
+	protected function prepare_text_field($text, $max_chars, $max_store_length = 255)
+	{
+		$text = (string) $text;
+		if ($text === '')
+		{
+			return '';
+		}
+
+		$text = truncate_string($text, $max_chars, $max_store_length);
+		$encoded = utf8_encode_ucr($text);
+
+		if (utf8_strlen($encoded) > $max_store_length)
+		{
+			$chars = utf8_str_split(html_entity_decode($text, ENT_COMPAT, 'UTF-8'));
+			$chars = array_map(function($char) {
+				return utf8_encode_ucr(utf8_htmlspecialchars($char));
+			}, $chars);
+
+			while (!empty($chars) && utf8_strlen(implode('', $chars)) > $max_store_length)
+			{
+				array_pop($chars);
+			}
+			$encoded = implode('', $chars);
+		}
+
+		return $encoded;
+	}
+
+	/**
 	 * Bulk update item hierarchy (parent_id and item_order) from nested SortableJS output.
+	 * Validates the complete proposed hierarchy before writing (existing IDs, no self-parenting,
+	 * no cycles, max depth 3) and applies changed rows in a single batched UPDATE query.
 	 *
 	 * @param array $items List of array('id' => int, 'parent_id' => int, 'order' => int)
+	 * @return bool True if the hierarchy is valid (and updated if changed), false if rejected
 	 */
 	public function update_hierarchy(array $items)
 	{
 		if (empty($items))
 		{
-			return;
+			return false;
 		}
 
 		$all_map = $this->get_items_by_id_map();
+		if (empty($all_map))
+		{
+			return false;
+		}
 
-		$this->db->sql_transaction('begin');
+		// Build complete proposed parent map starting from current DB state
+		$proposed_parents = [];
+		foreach ($all_map as $existing_id => $row)
+		{
+			$proposed_parents[(int) $existing_id] = (int) $row['parent_id'];
+		}
 
+		$proposed_orders = [];
 		foreach ($items as $item)
 		{
 			$id = (int) ($item['id'] ?? 0);
 			$parent_id = (int) ($item['parent_id'] ?? 0);
 			$order = (int) ($item['order'] ?? 0);
 
-			if ($id > 0)
+			// Require existing item ID
+			if ($id <= 0 || !isset($all_map[$id]))
 			{
-				if ($parent_id > 0)
+				return false;
+			}
+
+			// Reject self-parenting or non-existent parent ID
+			if ($parent_id < 0 || $parent_id === $id || ($parent_id > 0 && !isset($all_map[$parent_id])))
+			{
+				return false;
+			}
+
+			$proposed_parents[$id] = $parent_id;
+			$proposed_orders[$id] = $order;
+		}
+
+		if (empty($proposed_orders))
+		{
+			return false;
+		}
+
+		// Validate the complete proposed tree for cycles and max depth (3 levels)
+		foreach ($proposed_parents as $id => $parent_id)
+		{
+			$visited = [$id => true];
+			$depth = 1;
+			$curr_parent = $parent_id;
+
+			while ($curr_parent > 0)
+			{
+				if (!isset($proposed_parents[$curr_parent]) || isset($visited[$curr_parent]))
 				{
-					$parent_level = $this->get_item_level($parent_id, $all_map);
-					$subtree_height = $this->get_subtree_height($id, $all_map);
-					if (($parent_level + 1 + $subtree_height) > 3)
-					{
-						$parent_id = (int) ($all_map[$id]['parent_id'] ?? 0);
-					}
+					return false;
 				}
 
-				$sql = 'UPDATE ' . $this->table_name . '
-					SET parent_id = ' . (int) $parent_id . ',
-						item_order = ' . (int) $order . '
-					WHERE item_id = ' . (int) $id;
-				$this->db->sql_query($sql);
+				$visited[$curr_parent] = true;
+				$depth++;
+
+				if ($depth > 3)
+				{
+					return false;
+				}
+
+				$curr_parent = $proposed_parents[$curr_parent];
 			}
 		}
 
-		$this->db->sql_transaction('commit');
-	}
+		// Collect only items that actually changed
+		$changed_ids = [];
+		$parent_cases = [];
+		$order_cases = [];
 
-	/**
-	 * Bulk update item order from an array of item IDs in order.
-	 *
-	 * @param array $item_ids List of item_id in desired sequence
-	 */
-	public function update_orders(array $item_ids)
-	{
-		if (empty($item_ids))
+		foreach ($proposed_orders as $id => $order)
 		{
-			return;
-		}
-
-		$this->db->sql_transaction('begin');
-
-		$order = 1;
-		foreach ($item_ids as $id)
-		{
-			$id = (int) $id;
-			if ($id > 0)
+			$new_parent = $proposed_parents[$id];
+			if ($new_parent !== (int) $all_map[$id]['parent_id'] || $order !== (int) $all_map[$id]['item_order'])
 			{
-				$sql = 'UPDATE ' . $this->table_name . '
-					SET item_order = ' . (int) $order . '
-					WHERE item_id = ' . (int) $id;
-				$this->db->sql_query($sql);
-				$order++;
+				$changed_ids[] = $id;
+				$parent_cases[] = 'WHEN ' . $id . ' THEN ' . $new_parent;
+				$order_cases[] = 'WHEN ' . $id . ' THEN ' . $order;
 			}
 		}
 
-		$this->db->sql_transaction('commit');
+		if (!empty($changed_ids))
+		{
+			$sql = 'UPDATE ' . $this->table_name . '
+				SET parent_id = CASE item_id ' . implode(' ', $parent_cases) . ' ELSE parent_id END,
+					item_order = CASE item_id ' . implode(' ', $order_cases) . ' ELSE item_order END
+				WHERE ' . $this->db->sql_in_set('item_id', $changed_ids);
+			$this->db->sql_query($sql);
+			$this->purge_cache();
+		}
+
+		return true;
 	}
 
 	/**
@@ -544,6 +594,8 @@ class menu_operator
 		$sql = 'DELETE FROM ' . $this->table_name . '
 			WHERE ' . $this->db->sql_in_set('item_id', $ids_to_delete);
 		$this->db->sql_query($sql);
+
+		$this->purge_cache();
 	}
 
 	/**
@@ -567,61 +619,6 @@ class menu_operator
 	}
 
 	/**
-	 * Move item order up or down.
-	 *
-	 * @param int    $item_id
-	 * @param string $direction 'up' or 'down'
-	 */
-	public function move_item($item_id, $direction)
-	{
-		$current = $this->get_item($item_id);
-		if (!$current)
-		{
-			return;
-		}
-
-		$current_order = (int) $current['item_order'];
-
-		if ($direction === 'up')
-		{
-			$sql = 'SELECT item_id, item_order FROM ' . $this->table_name . '
-				WHERE item_order < ' . (int) $current_order . '
-				ORDER BY item_order DESC';
-		}
-		else
-		{
-			$sql = 'SELECT item_id, item_order FROM ' . $this->table_name . '
-				WHERE item_order > ' . (int) $current_order . '
-				ORDER BY item_order ASC';
-		}
-
-		$result = $this->db->sql_query_limit($sql, 1);
-		$target = $this->db->sql_fetchrow($result);
-		$this->db->sql_freeresult($result);
-
-		if ($target)
-		{
-			$target_id = (int) $target['item_id'];
-			$target_order = (int) $target['item_order'];
-
-			$this->db->sql_transaction('begin');
-
-			// Swap order values
-			$sql = 'UPDATE ' . $this->table_name . '
-				SET item_order = ' . (int) $target_order . '
-				WHERE item_id = ' . (int) $item_id;
-			$this->db->sql_query($sql);
-
-			$sql = 'UPDATE ' . $this->table_name . '
-				SET item_order = ' . (int) $current_order . '
-				WHERE item_id = ' . (int) $target_id;
-			$this->db->sql_query($sql);
-
-			$this->db->sql_transaction('commit');
-		}
-	}
-
-	/**
 	 * Toggle item enabled state.
 	 *
 	 * @param int $item_id
@@ -637,6 +634,8 @@ class menu_operator
 				SET item_enabled = ' . $new_state . '
 				WHERE item_id = ' . (int) $item_id;
 			$this->db->sql_query($sql);
+
+			$this->purge_cache();
 
 			return $new_state;
 		}
@@ -710,12 +709,33 @@ class menu_operator
 	}
 
 	/**
+	 * Purge menu cached data.
+	 *
+	 * @return void
+	 */
+	public function purge_cache()
+	{
+		if ($this->cache !== null)
+		{
+			$this->cache->destroy('_vinny_menu_items');
+			$this->cache->destroy('_vinny_menu_reg_groups');
+		}
+	}
+
+	/**
 	 * Get base registered group IDs (e.g. REGISTERED and REGISTERED_COPPA).
 	 *
 	 * @return array
 	 */
 	public function get_registered_group_ids()
 	{
+		$ids = ($this->cache !== null) ? $this->cache->get('_vinny_menu_reg_groups') : false;
+
+		if (is_array($ids))
+		{
+			return $ids;
+		}
+
 		$sql = 'SELECT group_id FROM ' . GROUPS_TABLE . "
 			WHERE group_name IN ('REGISTERED', 'REGISTERED_COPPA')";
 		$result = $this->db->sql_query($sql);
@@ -726,7 +746,14 @@ class menu_operator
 		}
 		$this->db->sql_freeresult($result);
 
-		return !empty($ids) ? $ids : [2, 3];
+		$ids = !empty($ids) ? $ids : [2, 3];
+
+		if ($this->cache !== null)
+		{
+			$this->cache->put('_vinny_menu_reg_groups', $ids, 86400);
+		}
+
+		return $ids;
 	}
 
 	/**
@@ -736,26 +763,74 @@ class menu_operator
 	 */
 	public function get_visible_menu_tree()
 	{
-		$user_id = isset($this->user->data['user_id']) ? (int) $this->user->data['user_id'] : 0;
-		$primary_group = isset($this->user->data['group_id']) ? (int) $this->user->data['group_id'] : 0;
-		$user_groups = ($user_id > 0) ? $this->get_user_group_ids($user_id) : [];
+		$items = ($this->cache !== null) ? $this->cache->get('_vinny_menu_items') : false;
 
-		if (empty($user_groups) && $primary_group > 0)
+		if (!is_array($items))
 		{
-			$user_groups = [$primary_group];
+			$sql = 'SELECT * FROM ' . $this->table_name . '
+				WHERE item_enabled = 1
+				ORDER BY item_order ASC, item_id ASC';
+			$result = $this->db->sql_query($sql);
+
+			$items = [];
+			while ($row = $this->db->sql_fetchrow($result))
+			{
+				$items[] = $row;
+			}
+			$this->db->sql_freeresult($result);
+
+			if ($this->cache !== null)
+			{
+				$this->cache->put('_vinny_menu_items', $items);
+			}
 		}
 
-		$base_groups = $this->get_registered_group_ids();
+		if (empty($items))
+		{
+			return [];
+		}
 
-		$sql = 'SELECT * FROM ' . $this->table_name . '
-			WHERE item_enabled = 1
-			ORDER BY item_order ASC, item_id ASC';
-		$result = $this->db->sql_query($sql);
+		// Check if any enabled item has group restrictions configured
+		$has_group_restrictions = false;
+		foreach ($items as $item)
+		{
+			if (!empty($item['item_hide_groups']))
+			{
+				$has_group_restrictions = true;
+				break;
+			}
+		}
+
+		$user_id = isset($this->user->data['user_id']) ? (int) $this->user->data['user_id'] : 0;
+		$primary_group = isset($this->user->data['group_id']) ? (int) $this->user->data['group_id'] : 0;
+		$is_bot = !empty($this->user->data['is_bot']);
+		$is_anonymous = ($user_id <= 0 || (defined('ANONYMOUS') && $user_id === (int) ANONYMOUS) || $user_id === 1);
+
+		$user_groups = [];
+		$base_groups = [2, 3];
+
+		if ($has_group_restrictions)
+		{
+			$base_groups = $this->get_registered_group_ids();
+
+			if ($is_anonymous || $is_bot)
+			{
+				$user_groups = ($primary_group > 0) ? [$primary_group] : [];
+			}
+			else
+			{
+				$user_groups = ($user_id > 0) ? $this->get_user_group_ids($user_id) : [];
+				if (empty($user_groups) && $primary_group > 0)
+				{
+					$user_groups = [$primary_group];
+				}
+			}
+		}
 
 		$all_items = [];
-		while ($row = $this->db->sql_fetchrow($result))
+		foreach ($items as $row)
 		{
-			if (!empty($row['item_hide_groups']))
+			if ($has_group_restrictions && !empty($row['item_hide_groups']))
 			{
 				$hidden_groups = array_map('intval', explode(',', $row['item_hide_groups']));
 				if ($this->is_item_hidden($user_groups, $primary_group, $hidden_groups, $base_groups))
@@ -768,7 +843,6 @@ class menu_operator
 			$all_items[$row['item_id']] = $row;
 			$all_items[$row['item_id']]['children'] = [];
 		}
-		$this->db->sql_freeresult($result);
 
 		$tree = [];
 		foreach ($all_items as $id => $item)
@@ -800,11 +874,18 @@ class menu_operator
 			return [];
 		}
 
+		// Guests / Anonymous users do not have secondary groups in USER_GROUP_TABLE
+		if ((defined('ANONYMOUS') && $user_id === (int) ANONYMOUS) || $user_id === 1)
+		{
+			$primary = isset($this->user->data['group_id']) ? (int) $this->user->data['group_id'] : 1;
+			return [$primary];
+		}
+
 		$groups = [];
 		$sql = 'SELECT group_id FROM ' . USER_GROUP_TABLE . '
 			WHERE user_id = ' . (int) $user_id . '
 				AND user_pending = 0';
-		$result = $this->db->sql_query($sql);
+		$result = $this->db->sql_query($sql, 3600);
 		while ($row = $this->db->sql_fetchrow($result))
 		{
 			$groups[] = (int) $row['group_id'];
@@ -843,7 +924,7 @@ class menu_operator
 		while ($row = $this->db->sql_fetchrow($result))
 		{
 			$g_id = (int) $row['group_id'];
-			$g_name = ($row['group_type'] == 3 && isset($this->user->lang['G_' . $row['group_name']])) ? $this->user->lang['G_' . $row['group_name']] : $row['group_name'];
+			$g_name = ($this->group_helper !== null) ? $this->group_helper->get_name($row['group_name']) : ((defined('GROUP_SPECIAL') && (int) $row['group_type'] === GROUP_SPECIAL && isset($this->user->lang['G_' . $row['group_name']])) ? $this->user->lang['G_' . $row['group_name']] : $row['group_name']);
 			$groups[] = [
 				'group_id'   => $g_id,
 				'group_name' => $g_name,

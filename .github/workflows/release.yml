@@ -1,0 +1,101 @@
+name: Release on version bump
+
+# Runs when a push to main modifies composer.json (where the extension version is defined),
+# or when triggered manually via workflow_dispatch.
+# Idempotent: if the tag vX.Y.Z already exists, the job exits cleanly without duplicating a release.
+on:
+  push:
+    branches: [main]
+    paths:
+      - composer.json
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read version from composer.json
+        id: version
+        run: |
+          VERSION="$(jq -r '.version // empty' composer.json)"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid or missing version in composer.json: '$VERSION'" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Check if release tag already exists
+        id: check
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if git rev-parse "v${VERSION}" >/dev/null 2>&1; then
+            echo "Tag v${VERSION} already exists. Skipping release."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build clean phpBB extension package
+        if: steps.check.outputs.exists == 'false'
+        id: package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          STAGE_ROOT="$(mktemp -d)"
+          STAGE_DIR="${STAGE_ROOT}/vinny/menu"
+          mkdir -p "$STAGE_DIR"
+
+          for dir in acp adm config controller event language migrations service styles; do
+            if [ -d "$dir" ]; then
+              cp -R "$dir" "$STAGE_DIR/"
+            fi
+          done
+
+          for file in composer.json license.txt ext.php; do
+            if [ -f "$file" ]; then
+              cp "$file" "$STAGE_DIR/"
+            fi
+          done
+
+          ZIP_NAME="header_menu_${VERSION}.zip"
+          (cd "$STAGE_ROOT" && zip -r "${GITHUB_WORKSPACE}/${ZIP_NAME}" vinny)
+          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+
+          echo "Package contents:"
+          unzip -l "${GITHUB_WORKSPACE}/${ZIP_NAME}"
+
+      - name: Create tag and publish GitHub Release
+        if: steps.check.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          ZIP_NAME: ${{ steps.package.outputs.zip_name }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "v${VERSION}" -m "v${VERSION}"
+          git push origin "v${VERSION}"
+
+          RELEASE_ARGS=(
+            "v${VERSION}"
+            "${ZIP_NAME}"
+            --title "Header Menu v${VERSION}"
+            --generate-notes
+          )
+
+          if [[ "$VERSION" == *-* ]]; then
+            RELEASE_ARGS+=(--prerelease)
+          else
+            RELEASE_ARGS+=(--latest)
+          fi
+
+          gh release create "${RELEASE_ARGS[@]}"

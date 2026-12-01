@@ -33,7 +33,7 @@ Header Menu is a phpBB 3.3+ extension that allows administrators to create, reor
 
 If you find this extension useful, you can support its development on Ko-fi:
 
-[![Support me on Ko-fi](https://camo.githubusercontent.com/201ef269611db7eb6b5d08e9f756ab8980df3014b64492770bdf13a6ed924641/68747470733a2f2f6b6f2d66692e636f6d2f696d672f676974687562627574746f6e5f736d2e737667)](https://ko-fi.com/vinny1)
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/J3J51IS0BE)
 
 ## License
 

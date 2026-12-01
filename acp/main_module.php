@@ -27,7 +27,19 @@ class main_module
 	 */
 	public function main($id, $mode)
 	{
-		global $phpbb_container, $language, $template, $request, $config, $phpbb_root_path, $phpEx;
+		global $phpbb_container;
+
+		/** @var \phpbb\language\language $language */
+		$language = $phpbb_container->get('language');
+
+		/** @var \phpbb\template\template $template */
+		$template = $phpbb_container->get('template');
+
+		/** @var \phpbb\request\request_interface $request */
+		$request = $phpbb_container->get('request');
+
+		/** @var \phpbb\config\config $config */
+		$config = $phpbb_container->get('config');
 
 		$language->add_lang(['info_acp_menu', 'common'], 'vinny/menu');
 
